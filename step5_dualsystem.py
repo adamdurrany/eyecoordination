@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 from speech_service import SpeechService
-from board_config import CONFIG_PATH, load_board
+from board_config import CONFIG_PATH, load_pages
 from caregiver_store import (
     log_patient_event,
     get_unnotified_patient_updates,
@@ -18,13 +18,60 @@ from step3_calibratedgaze import (
     make_mesh, open_camera, read_frame, read_key,
 )
 
-BOARD_ITEMS = load_board()
-WORDS = tuple(item["label"] for item in BOARD_ITEMS)
+BOARD_PAGES = load_pages()
+CURRENT_PAGE_INDEX = 0
+BOARD_ITEMS = BOARD_PAGES[CURRENT_PAGE_INDEX]["items"]
+WORDS = tuple(item["label"] for item in BOARD_ITEMS) + ("PREVIOUS PAGE", "NEXT PAGE")
 WINDOW = "EyeComm - Webcam Communication"
 BG = (30, 24, 19)
 WHITE = (245, 245, 245)
 CYAN = (235, 205, 35)
 GREEN = (110, 230, 100)
+
+
+def refresh_current_page_globals():
+    """Refresh active-page data and the labels used by gaze navigation."""
+    global BOARD_ITEMS, WORDS
+    BOARD_ITEMS = BOARD_PAGES[CURRENT_PAGE_INDEX]["items"]
+    controls = []
+    if CURRENT_PAGE_INDEX > 0:
+        controls.append("PREVIOUS PAGE")
+    if CURRENT_PAGE_INDEX < len(BOARD_PAGES) - 1:
+        controls.append("NEXT PAGE")
+    WORDS = tuple(item["label"] for item in BOARD_ITEMS) + tuple(controls)
+
+
+def get_selectable_items():
+    """Words followed by the page controls that are valid on the current page."""
+    items = list(BOARD_ITEMS)
+    if CURRENT_PAGE_INDEX > 0:
+        items.append({
+            "label": "PREVIOUS PAGE",
+            "spoken_phrase": "",
+            "category": "Page navigation",
+            "action": "previous_page",
+        })
+    if CURRENT_PAGE_INDEX < len(BOARD_PAGES) - 1:
+        items.append({
+            "label": "NEXT PAGE",
+            "spoken_phrase": "",
+            "category": "Page navigation",
+            "action": "next_page",
+        })
+    return items
+
+
+def change_board_page(step, speech=None):
+    """Change page while leaving all eye-detection and gaze algorithms untouched."""
+    global CURRENT_PAGE_INDEX
+    target = CURRENT_PAGE_INDEX + step
+    if target < 0 or target >= len(BOARD_PAGES):
+        return False
+    CURRENT_PAGE_INDEX = target
+    refresh_current_page_globals()
+    if speech is not None:
+        speech.speak(f"{BOARD_PAGES[CURRENT_PAGE_INDEX]['title']} page")
+    return True
 
 
 def put(img, txt, x, y, size=0.75, color=WHITE, thick=2):
@@ -89,65 +136,69 @@ def draw_calibration(screen, calib):
 
 
 def draw_board(screen, selected, tokens):
-    cv2.rectangle(
-        screen, (32, 92), (1248, 173),
-        (45, 42, 37), -1
-    )
-
-    put(
-        screen, "MESSAGE",
-        52, 120, 0.56,
-        (155, 185, 202), 1
-    )
-
+    cv2.rectangle(screen, (32, 92), (1248, 173), (45, 42, 37), -1)
+    put(screen, "MESSAGE", 52, 120, 0.56, (155, 185, 202), 1)
     message = " ".join(tokens) if tokens else "No message yet"
+    put(screen, fit_text(message, 1160, 0.95), 52, 156, 0.95)
+
+    page = BOARD_PAGES[CURRENT_PAGE_INDEX]
     put(
         screen,
-        fit_text(message, 1160, 0.95),
-        52, 156, 0.95
+        f"{page['title'].upper()}  |  PAGE {CURRENT_PAGE_INDEX + 1} OF {len(BOARD_PAGES)}",
+        42, 198, 0.58, (155, 185, 202), 1
     )
 
-    gap = 16
+    display_items = get_selectable_items()
+    gap = 12
     left = 32
     available = 1216
-    card_w = (available - 2 * gap) // 3
+    card_w = (available - 3 * gap) // 4
 
-    for idx, item in enumerate(BOARD_ITEMS):
-        row, col = divmod(idx, 3)
+    for idx, item in enumerate(display_items):
+        row, col = divmod(idx, 4)
         x1 = left + col * (card_w + gap)
-        y1 = 197 + row * 164
+        y1 = 211 + row * 137
         x2 = x1 + card_w
-        y2 = y1 + 147
+        y2 = y1 + 124
         active = idx == selected
+        is_navigation = item["action"] in ("previous_page", "next_page")
+        is_clear = item["action"] == "clear"
 
-        cv2.rectangle(
-            screen, (x1, y1), (x2, y2),
-            (115, 85, 15) if active else (57, 52, 46),
-            -1
+        if active:
+            fill = (115, 85, 15)
+        elif is_navigation:
+            fill = (48, 66, 82)
+        elif is_clear:
+            fill = (75, 48, 48)
+        else:
+            fill = (57, 52, 46)
+
+        border_color = CYAN if active else (
+            (100, 145, 175) if is_navigation else (95, 90, 80)
         )
-        cv2.rectangle(
-            screen, (x1, y1), (x2, y2),
-            CYAN if active else (95, 90, 80),
-            3
-        )
+        cv2.rectangle(screen, (x1, y1), (x2, y2), fill, -1)
+        cv2.rectangle(screen, (x1, y1), (x2, y2), border_color, 3)
 
         label = item["label"]
-        category = item["category"]
+        scale = 0.82 if len(label) > 12 else 1.02
+        label = fit_text(label, card_w - 24, scale)
         text_size = cv2.getTextSize(
-            label, cv2.FONT_HERSHEY_SIMPLEX, 1.25, 3
+            label, cv2.FONT_HERSHEY_SIMPLEX, scale, 2
         )[0]
         put(
             screen, label,
             x1 + (card_w - text_size[0]) // 2,
-            y1 + 78, 1.25, WHITE, 3
+            y1 + 69, scale, WHITE, 2
         )
+
+        category = item["category"].upper()
         cat_size = cv2.getTextSize(
-            category, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1
+            category, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1
         )[0]
         put(
-            screen, category.upper(),
+            screen, category,
             x1 + (card_w - cat_size[0]) // 2,
-            y1 + 119, 0.48, (190, 190, 190), 1
+            y1 + 101, 0.43, (190, 190, 190), 1
         )
 
 
@@ -237,7 +288,7 @@ def draw_screen(
         put(
             screen,
             fit_text("CONFIRM EMERGENCY: blink again to send alert", 950, 0.62),
-            38, 525, 0.62, (40, 40, 255), 2
+            38, 493, 0.62, (40, 40, 255), 2
         )
 
     put(
@@ -262,7 +313,11 @@ def draw_screen(
 
 
 def run_app(show_caregiver=False):
-    global BOARD_ITEMS, WORDS
+    global BOARD_PAGES, CURRENT_PAGE_INDEX, BOARD_ITEMS, WORDS
+    BOARD_PAGES = load_pages()
+    CURRENT_PAGE_INDEX = 0
+    refresh_current_page_globals()
+
     profile = load_profile()
 
     state = "BLINK_TEST" if profile else "CALIBRATING"
@@ -380,13 +435,26 @@ def run_app(show_caregiver=False):
             try:
                 current_board_mtime = CONFIG_PATH.stat().st_mtime_ns
                 if current_board_mtime != board_mtime:
-                    updated_items = load_board()
-                    if updated_items:
-                        BOARD_ITEMS = updated_items
-                        WORDS = tuple(item["label"] for item in BOARD_ITEMS)
-                        selected = min(selected, len(BOARD_ITEMS) - 1)
+                    updated_pages = load_pages()
+                    if updated_pages:
+                        current_page_id = BOARD_PAGES[CURRENT_PAGE_INDEX]["id"]
+                        BOARD_PAGES = updated_pages
+                        matching_page = next(
+                            (
+                                index for index, page in enumerate(BOARD_PAGES)
+                                if page["id"] == current_page_id
+                            ),
+                            None,
+                        )
+                        CURRENT_PAGE_INDEX = (
+                            matching_page
+                            if matching_page is not None
+                            else min(CURRENT_PAGE_INDEX, len(BOARD_PAGES) - 1)
+                        )
+                        refresh_current_page_globals()
+                        selected = min(selected, len(WORDS) - 1)
                         board_mtime = current_board_mtime
-                        notice = "Caregiver updated the communication board."
+                        notice = "Caregiver updated the communication pages."
             except OSError:
                 pass
 
@@ -462,76 +530,97 @@ def run_app(show_caregiver=False):
                         direction = "CENTER"
 
                         if now - last_select >= 0.70:
-                            item = BOARD_ITEMS[selected]
-                            word = item["label"]
+                            selected_item = get_selectable_items()[selected]
 
-                            if item["action"] == "clear":
-                                tokens.clear()
+                            if selected_item["action"] == "previous_page":
                                 emergency_confirmation = None
-                                notice = "Message cleared."
-                            else:
-                                phrase = item["spoken_phrase"]
-                                is_emergency = (
-                                    word == "HELP"
-                                    or item.get("category", "").strip().lower() == "emergency"
-                                )
+                                if change_board_page(-1, speech):
+                                    notice = f"Opened page: {BOARD_PAGES[CURRENT_PAGE_INDEX]['title']}"
+                                    selected = 0
+                                nav.reset()
+                                gaze.reset()
+                                direction = "CENTER"
 
-                                if is_emergency:
-                                    # Require a second deliberate selection of the same
-                                    # emergency button before sending the caregiver alert.
-                                    if (
-                                        emergency_confirmation
-                                        and emergency_confirmation["label"] == word
-                                        and now <= emergency_confirmation_deadline
-                                    ):
+                            elif selected_item["action"] == "next_page":
+                                emergency_confirmation = None
+                                if change_board_page(1, speech):
+                                    notice = f"Opened page: {BOARD_PAGES[CURRENT_PAGE_INDEX]['title']}"
+                                    selected = 0
+                                nav.reset()
+                                gaze.reset()
+                                direction = "CENTER"
+
+                            else:
+                                item = selected_item
+                                word = item["label"]
+
+                                if item["action"] == "clear":
+                                    tokens.clear()
+                                    emergency_confirmation = None
+                                    notice = "Message cleared."
+                                else:
+                                    phrase = item["spoken_phrase"]
+                                    is_emergency = (
+                                        word == "HELP"
+                                        or item.get("category", "").strip().lower() == "emergency"
+                                    )
+
+                                    if is_emergency:
+                                        # Require a second deliberate selection of the same
+                                        # emergency button before sending the caregiver alert.
+                                        if (
+                                            emergency_confirmation
+                                            and emergency_confirmation["label"] == word
+                                            and now <= emergency_confirmation_deadline
+                                        ):
+                                            tokens.append(word)
+                                            queued = speech.speak(phrase)
+                                            try:
+                                                log_patient_event(
+                                                    label=word,
+                                                    spoken_phrase=phrase,
+                                                    emergency=True,
+                                                )
+                                                notice = f"CONFIRMED: emergency alert sent for {word}."
+                                            except Exception as exc:
+                                                notice = f"Emergency logging failed: {exc}"
+                                                print(notice)
+                                            if not queued:
+                                                notice += " Speech unavailable."
+                                            emergency_confirmation = None
+                                        else:
+                                            emergency_confirmation = {
+                                                "label": word,
+                                                "spoken_phrase": phrase,
+                                            }
+                                            emergency_confirmation_deadline = (
+                                                now + emergency_confirmation_seconds
+                                            )
+                                            notice = (
+                                                f"Confirm {word}: blink again within "
+                                                f"{int(emergency_confirmation_seconds)} seconds to alert caregiver."
+                                            )
+                                    else:
+                                        emergency_confirmation = None
                                         tokens.append(word)
                                         queued = speech.speak(phrase)
                                         try:
                                             log_patient_event(
                                                 label=word,
                                                 spoken_phrase=phrase,
-                                                emergency=True,
+                                                emergency=False,
                                             )
-                                            notice = f"CONFIRMED: emergency alert sent for {word}."
                                         except Exception as exc:
-                                            notice = f"Emergency logging failed: {exc}"
-                                            print(notice)
-                                        if not queued:
-                                            notice += " Speech unavailable."
-                                        emergency_confirmation = None
-                                    else:
-                                        emergency_confirmation = {
-                                            "label": word,
-                                            "spoken_phrase": phrase,
-                                        }
-                                        emergency_confirmation_deadline = (
-                                            now + emergency_confirmation_seconds
-                                        )
-                                        notice = (
-                                            f"Confirm {word}: blink again within "
-                                            f"{int(emergency_confirmation_seconds)} seconds to alert caregiver."
-                                        )
-                                else:
-                                    emergency_confirmation = None
-                                    tokens.append(word)
-                                    queued = speech.speak(phrase)
-                                    try:
-                                        log_patient_event(
-                                            label=word,
-                                            spoken_phrase=phrase,
-                                            emergency=False,
-                                        )
-                                    except Exception as exc:
-                                        print(f"Caregiver event logging failed: {exc}")
+                                            print(f"Caregiver event logging failed: {exc}")
 
-                                    if queued:
-                                        notice = f"Selected; speaking: {word}"
-                                    else:
-                                        notice = (
-                                            "Speech failed: "
-                                            + (speech.error or "speech engine is not ready")
-                                        )
-                                        print(notice)
+                                        if queued:
+                                            notice = f"Selected; speaking: {word}"
+                                        else:
+                                            notice = (
+                                                "Speech failed: "
+                                                + (speech.error or "speech engine is not ready")
+                                            )
+                                            print(notice)
 
                             last_select = now
 

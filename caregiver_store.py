@@ -4,16 +4,29 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from datetime import datetime
+from contextlib import contextmanager
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DB_PATH = DATA_DIR / "eyecomm_caregiver.db"
 
 
+@contextmanager
 def _connect():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    return conn
+
+    try:
+        yield conn
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
 
 
 def initialise_store():

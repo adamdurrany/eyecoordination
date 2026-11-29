@@ -1,40 +1,173 @@
 {
-    "items": [
+    "version": 2,
+    "pages": [
         {
-            "label": "YES",
-            "spoken_phrase": "Yes",
-            "category": "Basic",
-            "action": "speak"
+            "id": "basic_needs",
+            "title": "Basic Needs",
+            "items": [
+                {
+                    "label": "YES",
+                    "spoken_phrase": "Yes",
+                    "category": "Basic",
+                    "action": "speak"
+                },
+                {
+                    "label": "NO",
+                    "spoken_phrase": "No",
+                    "category": "Basic",
+                    "action": "speak"
+                },
+                {
+                    "label": "WATER",
+                    "spoken_phrase": "Please bring me a glass of water",
+                    "category": "Needs",
+                    "action": "speak"
+                },
+                {
+                    "label": "HELP",
+                    "spoken_phrase": "Help, I need assistance",
+                    "category": "Emergency",
+                    "action": "speak"
+                },
+                {
+                    "label": "TIRED",
+                    "spoken_phrase": "I am tired",
+                    "category": "Physical",
+                    "action": "speak"
+                },
+                {
+                    "label": "CLEAR",
+                    "spoken_phrase": "",
+                    "category": "Controls",
+                    "action": "clear"
+                }
+            ]
         },
         {
-            "label": "NO",
-            "spoken_phrase": "No",
-            "category": "Basic",
-            "action": "speak"
+            "id": "feelings",
+            "title": "Feelings",
+            "items": [
+                {
+                    "label": "HAPPY",
+                    "spoken_phrase": "I feel happy",
+                    "category": "Emotions",
+                    "action": "speak"
+                },
+                {
+                    "label": "SAD",
+                    "spoken_phrase": "I feel sad",
+                    "category": "Emotions",
+                    "action": "speak"
+                },
+                {
+                    "label": "WORRIED",
+                    "spoken_phrase": "I feel worried",
+                    "category": "Emotions",
+                    "action": "speak"
+                },
+                {
+                    "label": "SCARED",
+                    "spoken_phrase": "I feel scared",
+                    "category": "Emotions",
+                    "action": "speak"
+                },
+                {
+                    "label": "ANGRY",
+                    "spoken_phrase": "I feel angry",
+                    "category": "Emotions",
+                    "action": "speak"
+                },
+                {
+                    "label": "COMFORT",
+                    "spoken_phrase": "Please comfort me",
+                    "category": "Emotions",
+                    "action": "speak"
+                }
+            ]
         },
         {
-            "label": "WATER",
-            "spoken_phrase": "Please bring me a glass of water",
-            "category": "Needs",
-            "action": "speak"
+            "id": "health",
+            "title": "Health",
+            "items": [
+                {
+                    "label": "PAIN",
+                    "spoken_phrase": "I am in pain",
+                    "category": "Physical",
+                    "action": "speak"
+                },
+                {
+                    "label": "HEADACHE",
+                    "spoken_phrase": "I have a headache",
+                    "category": "Physical",
+                    "action": "speak"
+                },
+                {
+                    "label": "STOMACH PAIN",
+                    "spoken_phrase": "I have stomach pain",
+                    "category": "Physical",
+                    "action": "speak"
+                },
+                {
+                    "label": "DIZZY",
+                    "spoken_phrase": "I feel dizzy",
+                    "category": "Physical",
+                    "action": "speak"
+                },
+                {
+                    "label": "MEDICINE",
+                    "spoken_phrase": "I need my medicine",
+                    "category": "Needs",
+                    "action": "speak"
+                },
+                {
+                    "label": "DOCTOR",
+                    "spoken_phrase": "I need to see a doctor",
+                    "category": "Needs",
+                    "action": "speak"
+                }
+            ]
         },
         {
-            "label": "HELP",
-            "spoken_phrase": "Help, I need assistance",
-            "category": "Emergency",
-            "action": "speak"
-        },
-        {
-            "label": "TIRED",
-            "spoken_phrase": "I am tired",
-            "category": "Physical",
-            "action": "speak"
-        },
-        {
-            "label": "CLEAR",
-            "spoken_phrase": "",
-            "category": "Controls",
-            "action": "clear"
+            "id": "emergency",
+            "title": "Emergency",
+            "items": [
+                {
+                    "label": "HELP",
+                    "spoken_phrase": "Help, I need immediate assistance",
+                    "category": "Emergency",
+                    "action": "speak"
+                },
+                {
+                    "label": "URGENT",
+                    "spoken_phrase": "This is urgent. Please come now",
+                    "category": "Emergency",
+                    "action": "speak"
+                },
+                {
+                    "label": "CALL CAREGIVER",
+                    "spoken_phrase": "Please call my caregiver now",
+                    "category": "Emergency",
+                    "action": "speak"
+                },
+                {
+                    "label": "FALLEN",
+                    "spoken_phrase": "I have fallen and need help",
+                    "category": "Emergency",
+                    "action": "speak"
+                },
+                {
+                    "label": "CANNOT BREATHE",
+                    "spoken_phrase": "I am having difficulty breathing",
+                    "category": "Emergency",
+                    "action": "speak"
+                },
+                {
+                    "label": "CHEST PAIN",
+                    "spoken_phrase": "I have chest pain. Please help me",
+                    "category": "Emergency",
+                    "action": "speak"
+                }
+            ]
         }
     ]
 }

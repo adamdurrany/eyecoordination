@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import threading
+import re
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 from caregiver_store import (
     acknowledge_event,
@@ -12,7 +13,7 @@ from caregiver_store import (
     resolve_event,
     initialise_store,
 )
-from board_config import load_board, save_board
+from board_config import load_pages, save_pages
 
 
 class CaregiverDashboard:
@@ -27,12 +28,15 @@ class CaregiverDashboard:
         self._refresh_after_id = None
         self._alarm_stop = threading.Event()
         self._alarm_thread = None
-        self.board_items = load_board()
+        self.board_pages = load_pages()
+        self.selected_page_index = 0
+        self.board_items = self.board_pages[self.selected_page_index]["items"]
         self._editing_index = None
         self._build_ui()
         initialise_store()
         self.refresh()
         self.refresh_board_table()
+        self._refresh_page_selector()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_ui(self):
@@ -123,8 +127,8 @@ class CaregiverDashboard:
         intro = ttk.Label(
             self.editor_tab,
             text=(
-                "Add, edit or remove patient communication buttons. "
-                "Saved changes are picked up by the running patient app automatically."
+                "Manage multiple communication pages and customise the patient's words. "
+                "The patient can move between pages using eye navigation and an intentional blink."
             ),
             wraplength=950,
         )
@@ -132,12 +136,30 @@ class CaregiverDashboard:
 
         limit = ttk.Label(
             self.editor_tab,
-            text="Current patient screen limit: 6 buttons. Category 'Emergency' marks a selection as urgent.",
+            text="Each page supports up to 6 word buttons. Previous/Next Page controls are added automatically. Emergency-category buttons require confirmation.",
             foreground="#8a4b08",
         )
         limit.pack(anchor="w", pady=(0, 10))
 
-        list_frame = ttk.LabelFrame(self.editor_tab, text="Patient communication buttons", padding=8)
+        page_frame = ttk.LabelFrame(
+            self.editor_tab, text="Communication pages", padding=8
+        )
+        page_frame.pack(fill="x", pady=(0, 10))
+        ttk.Label(page_frame, text="Selected page:").pack(side="left")
+        self.page_var = tk.StringVar()
+        self.page_combo = ttk.Combobox(
+            page_frame,
+            textvariable=self.page_var,
+            state="readonly",
+            width=28,
+        )
+        self.page_combo.pack(side="left", padx=(8, 12))
+        self.page_combo.bind("<<ComboboxSelected>>", self.on_page_change)
+        ttk.Button(page_frame, text="Add page", command=self.add_page).pack(side="left", padx=3)
+        ttk.Button(page_frame, text="Rename page", command=self.rename_page).pack(side="left", padx=3)
+        ttk.Button(page_frame, text="Delete page", command=self.delete_page).pack(side="left", padx=3)
+
+        list_frame = ttk.LabelFrame(self.editor_tab, text="Buttons on selected page", padding=8)
         list_frame.pack(fill="both", expand=True, pady=(0, 10))
 
         columns = ("label", "phrase", "category", "action")
@@ -210,6 +232,115 @@ class CaregiverDashboard:
         self.editor_status = ttk.Label(self.editor_tab, text="Changes are saved to communication_words.json.")
         self.editor_status.pack(anchor="w", pady=(8, 0))
 
+    def _refresh_page_selector(self):
+        titles = [page["title"] for page in self.board_pages]
+        self.page_combo["values"] = titles
+        if self.board_pages:
+            self.selected_page_index = max(0, min(self.selected_page_index, len(self.board_pages) - 1))
+            self.page_var.set(self.board_pages[self.selected_page_index]["title"])
+
+    def on_page_change(self, _event=None):
+        title = self.page_var.get()
+        for index, page in enumerate(self.board_pages):
+            if page["title"] == title:
+                self.selected_page_index = index
+                self.board_items = page["items"]
+                self._editing_index = None
+                self.refresh_board_table()
+                self.clear_form()
+                self.editor_status.config(text=f"Editing page: {page['title']}. Save changes to apply them.")
+                return
+
+    def add_page(self):
+        title = simpledialog.askstring(
+            "Add communication page",
+            "Enter a name for the new page (maximum 32 characters):",
+            parent=self.root,
+        )
+        if title is None:
+            return
+        title = title.strip()
+        if not title:
+            messagebox.showwarning("EyeComm", "Enter a page name.")
+            return
+        if len(title) > 32:
+            messagebox.showwarning("EyeComm", "Page name must be 32 characters or fewer.")
+            return
+        if any(page["title"].casefold() == title.casefold() for page in self.board_pages):
+            messagebox.showwarning("EyeComm", "A page with that name already exists.")
+            return
+
+        page_id = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") or "page"
+        existing_ids = {page["id"] for page in self.board_pages}
+        base_id = page_id
+        suffix = 2
+        while page_id in existing_ids:
+            page_id = f"{base_id}_{suffix}"
+            suffix += 1
+
+        new_page = {
+            "id": page_id,
+            "title": title,
+            "items": [
+                {"label": "YES", "spoken_phrase": "Yes", "category": "Basic", "action": "speak"}
+            ],
+        }
+        self.board_pages.append(new_page)
+        self.selected_page_index = len(self.board_pages) - 1
+        self.board_items = new_page["items"]
+        self._refresh_page_selector()
+        self.refresh_board_table()
+        self.clear_form()
+        self.editor_status.config(text=f"Page '{title}' added. Add buttons and click Save changes.")
+
+    def rename_page(self):
+        if not self.board_pages:
+            return
+        current = self.board_pages[self.selected_page_index]
+        title = simpledialog.askstring(
+            "Rename communication page",
+            "Enter the new page name:",
+            initialvalue=current["title"],
+            parent=self.root,
+        )
+        if title is None:
+            return
+        title = title.strip()
+        if not title:
+            messagebox.showwarning("EyeComm", "Page name cannot be empty.")
+            return
+        if len(title) > 32:
+            messagebox.showwarning("EyeComm", "Page name must be 32 characters or fewer.")
+            return
+        if any(
+            index != self.selected_page_index and page["title"].casefold() == title.casefold()
+            for index, page in enumerate(self.board_pages)
+        ):
+            messagebox.showwarning("EyeComm", "A page with that name already exists.")
+            return
+        current["title"] = title
+        self._refresh_page_selector()
+        self.editor_status.config(text=f"Page renamed to '{title}'. Click Save changes to apply it.")
+
+    def delete_page(self):
+        if len(self.board_pages) <= 1:
+            messagebox.showinfo("EyeComm", "At least one communication page must remain.")
+            return
+        page = self.board_pages[self.selected_page_index]
+        if not messagebox.askyesno(
+            "Delete communication page",
+            f"Delete the '{page['title']}' page and all its buttons?",
+            parent=self.root,
+        ):
+            return
+        self.board_pages.pop(self.selected_page_index)
+        self.selected_page_index = min(self.selected_page_index, len(self.board_pages) - 1)
+        self.board_items = self.board_pages[self.selected_page_index]["items"]
+        self._refresh_page_selector()
+        self.refresh_board_table()
+        self.clear_form()
+        self.editor_status.config(text="Page deleted in the editor. Click Save changes to apply it.")
+
     def on_action_changed(self, _event=None):
         if self.action_var.get().lower() == "clear":
             self.phrase_var.set("")
@@ -261,8 +392,8 @@ class CaregiverDashboard:
         if len(self.board_items) >= self.MAX_BUTTONS:
             messagebox.showwarning(
                 "EyeComm",
-                "The current patient screen supports up to 6 buttons. "
-                "Remove a button before adding another.",
+                "Each communication page supports up to 6 buttons. "
+                "Select another page or remove a button before adding another.",
             )
             return
         if any(existing["label"] == item["label"] for existing in self.board_items):
@@ -326,20 +457,30 @@ class CaregiverDashboard:
             )
 
     def save_changes(self):
+        selected_page_id = self.board_pages[self.selected_page_index]["id"]
         try:
-            save_board(self.board_items)
-            self.board_items = load_board()
+            save_pages(self.board_pages)
+            self.board_pages = load_pages()
+            self.selected_page_index = next(
+                (
+                    index for index, page in enumerate(self.board_pages)
+                    if page["id"] == selected_page_id
+                ),
+                0,
+            )
+            self.board_items = self.board_pages[self.selected_page_index]["items"]
         except Exception as exc:
-            messagebox.showerror("EyeComm", f"Could not save communication board:\n{exc}")
+            messagebox.showerror("EyeComm", f"Could not save communication pages:\n{exc}")
             return
+        self._refresh_page_selector()
         self.refresh_board_table()
         self.clear_form()
         self.editor_status.config(
-            text="Saved. The patient application will reload the updated board automatically."
+            text="Saved. The running patient app will reload the updated pages automatically."
         )
         messagebox.showinfo(
             "EyeComm",
-            "Communication board saved successfully. The running patient app will detect the update.",
+            "Communication pages saved successfully. The running patient app will detect the update.",
         )
 
     def _start_alarm(self):
