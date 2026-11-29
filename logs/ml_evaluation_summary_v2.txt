@@ -1,0 +1,27 @@
+====================================================================
+EYECOMM MACHINE LEARNING EVALUATION REPORT (SCHEMA V2)
+====================================================================
+Generated : 2026-11-30T00:42:14+08:00
+ALS samples : 609 frames
+ALS participants : 1
+ALS class distribution:
+target_direction
+LEFT      320
+CENTER    124
+RIGHT     165
+
+--- 1. ALS PARTICIPANT-LEVEL VALIDATION ---
+LOSO validation NOT performed: only one participant is present. A frame-random split would risk participant/session leakage.
+
+--- 2. RANDOM FOREST FEATURE IMPORTANCE ---
+ratio_x           : 37.20%
+ear_mean          : 11.16%
+rel_ear_right     : 10.84%
+ear_diff          : 10.65%
+ear_right         : 10.51%
+rel_ear_left      : 9.83%
+ear_left          : 9.80%
+Saved model: C:\Users\HP\eyecoordination\models\als_gaze_rf.joblib
+
+--- 3. CROSS-COHORT EVALUATION ---
+Pending: collect separate student data at C:\Users\HP\eyecoordination\logs\students_generality_eval_v2.csv

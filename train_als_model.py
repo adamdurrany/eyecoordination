@@ -1,133 +1,238 @@
-"""Trains the core Random Forest model on ALS patient gaze data and evaluates generality on UIA students."""
-import os
-import sys
+"""Train and evaluate EyeComm's Random Forest gaze-direction classifier.
+
+The script trains on ALS participant data and evaluates cross-cohort
+performance on a separate healthy-student dataset. It never mixes the two
+cohorts during training.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
 import joblib
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.model_selection import LeaveOneGroupOut, StratifiedKFold, cross_val_predict
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+)
+from sklearn.model_selection import LeaveOneGroupOut
 
-from gaze_logger import EyeCommMLLogger
+from gaze_logger import EyeCommMLLogger, VALID_DIRECTIONS
 
-ALS_CSV_PATH = os.path.join("logs", "als_core_dataset.csv")
-STUDENTS_CSV_PATH = os.path.join("logs", "students_generality_eval.csv")
-MODEL_DIR = "models"
-MODEL_PATH = os.path.join(MODEL_DIR, "als_gaze_rf.joblib")
-REPORT_PATH = os.path.join("logs", "ml_evaluation_summary.txt")
+ROOT = Path(__file__).resolve().parent
+LOG_DIR = ROOT / "logs"
+ALS_CSV_PATH = LOG_DIR / "als_core_dataset_v2.csv"
+STUDENTS_CSV_PATH = LOG_DIR / "students_generality_eval_v2.csv"
+MODEL_DIR = ROOT / "models"
+MODEL_PATH = MODEL_DIR / "als_gaze_rf.joblib"
+REPORT_PATH = LOG_DIR / "ml_evaluation_summary_v2.txt"
 
 FEATURE_COLS = EyeCommMLLogger.FEATURE_COLS
 LABELS = ["LEFT", "CENTER", "RIGHT"]
+MIN_SAMPLES_PER_CLASS = 30
 
 
-def main():
-    if not os.path.isfile(ALS_CSV_PATH):
-        print(f"[ERROR] Core dataset not found at: {ALS_CSV_PATH}")
-        print("Run step5_dualsystem.py with COHORT = 'ALS_PATIENT' first to record calibration/gaze data.")
-        sys.exit(1)
+def load_dataset(path: Path, dataset_name: str) -> pd.DataFrame:
+    if not path.is_file():
+        raise FileNotFoundError(f"{dataset_name} not found: {path}")
+    df = pd.read_csv(path)
+    required = set(FEATURE_COLS + ["target_direction", "participant_id"])
+    missing = sorted(required - set(df.columns))
+    if missing:
+        raise ValueError(f"{dataset_name} is missing required columns: {missing}")
 
-    # 1. Load and clean the Core ALS Patient Dataset (5 patients)
-    als_df = pd.read_csv(ALS_CSV_PATH)
-    als_df = als_df.dropna(subset=FEATURE_COLS + ["target_direction"]).copy()
-    als_df["target_direction"] = als_df["target_direction"].str.upper().str.strip()
+    df = df.dropna(subset=FEATURE_COLS + ["target_direction", "participant_id"]).copy()
+    df["target_direction"] = df["target_direction"].astype(str).str.upper().str.strip()
+    df["participant_id"] = df["participant_id"].astype(str).str.strip()
+    df = df[df["target_direction"].isin(VALID_DIRECTIONS)]
+    for column in FEATURE_COLS:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+    df = df.dropna(subset=FEATURE_COLS)
+    if df.empty:
+        raise ValueError(f"{dataset_name} contains no valid labelled rows")
+    return df
 
-    if len(als_df) < 10:
-        print(f"[ERROR] Not enough logged rows ({len(als_df)} rows). Record at least 30 frames per direction first.")
-        sys.exit(1)
 
-    X_als = als_df[FEATURE_COLS]
-    y_als = als_df["target_direction"]
-    groups_als = als_df["participant_id"]
-    unique_patients = groups_als.nunique()
-
-    clf = RandomForestClassifier(
+def make_classifier() -> RandomForestClassifier:
+    return RandomForestClassifier(
         n_estimators=150,
         max_depth=10,
         random_state=42,
         class_weight="balanced",
+        n_jobs=-1,
     )
 
-    lines = []
-    lines.append("============================================================")
-    lines.append("EYECOMM MACHINE LEARNING EVALUATION REPORT")
-    lines.append("============================================================")
-    lines.append(f"Core Dataset Samples : {len(als_df)} frames across {unique_patients} ALS participant(s)")
-    lines.append(f"Class Distribution   : {y_als.value_counts().to_dict()}\n")
 
-    # 2. Cross-Validation on Core ALS Dataset
-    # Uses Leave-One-Subject-Out (LOSO) when >= 2 patients exist; falls back to 5-fold CV for single-user testing
-    if unique_patients >= 2:
-        cv_strategy = LeaveOneGroupOut()
-        cv_name = f"Leave-One-Subject-Out (LOSO across {unique_patients} ALS patients)"
-        y_pred_cv = cross_val_predict(clf, X_als, y_als, cv=cv_strategy, groups=groups_als)
+def grouped_validation(df: pd.DataFrame) -> tuple[list[str] | None, str]:
+    """Run LOSO only when there are independent participants and valid folds."""
+    participants = df["participant_id"].nunique()
+    class_counts = df["target_direction"].value_counts().to_dict()
+    if participants < 2:
+        return None, (
+            "LOSO validation NOT performed: only one participant is present. "
+            "A frame-random split would risk participant/session leakage."
+        )
+
+    predictions = pd.Series(index=df.index, dtype="object")
+    splitter = LeaveOneGroupOut()
+    X = df[FEATURE_COLS]
+    y = df["target_direction"]
+    groups = df["participant_id"]
+
+    for fold_number, (train_idx, test_idx) in enumerate(splitter.split(X, y, groups), start=1):
+        train_labels = set(y.iloc[train_idx])
+        if not set(LABELS).issubset(train_labels):
+            held_out = sorted(set(groups.iloc[test_idx]))
+            return None, (
+                "LOSO validation cannot be completed reliably: training fold "
+                f"{fold_number} (holding out {held_out}) does not contain all three "
+                f"directions. Training-fold labels: {sorted(train_labels)}. "
+                "Collect LEFT, CENTER and RIGHT samples from each participant."
+            )
+        fold_model = make_classifier()
+        fold_model.fit(X.iloc[train_idx], y.iloc[train_idx])
+        predictions.iloc[test_idx] = fold_model.predict(X.iloc[test_idx])
+
+    return predictions.tolist(), f"Leave-One-Subject-Out validation across {participants} participants"
+
+
+def describe_metrics(y_true, y_pred, title: str) -> list[str]:
+    lines = [title]
+    lines.append(f"Accuracy          : {accuracy_score(y_true, y_pred) * 100:.2f}%")
+    lines.append(f"Balanced accuracy : {balanced_accuracy_score(y_true, y_pred) * 100:.2f}%")
+    lines.append(f"Macro F1-score    : {f1_score(y_true, y_pred, labels=LABELS, average='macro', zero_division=0) * 100:.2f}%")
+    lines.append("Classification report:")
+    lines.append(classification_report(y_true, y_pred, labels=LABELS, zero_division=0))
+    lines.append("Confusion matrix (rows=actual, columns=predicted; LEFT, CENTER, RIGHT):")
+    lines.append(str(confusion_matrix(y_true, y_pred, labels=LABELS)))
+    return lines
+
+
+def main() -> int:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        als_df = load_dataset(ALS_CSV_PATH, "ALS core dataset")
+    except Exception as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+
+    counts = als_df["target_direction"].value_counts().reindex(LABELS, fill_value=0)
+    if (counts < MIN_SAMPLES_PER_CLASS).any():
+        print("[ERROR] Insufficient ALS samples per gaze direction.")
+        print(counts.to_string())
+        print(f"Collect at least {MIN_SAMPLES_PER_CLASS} valid frames for EACH direction.")
+        return 1
+
+    if set(als_df["target_direction"].unique()) != set(LABELS):
+        print("[ERROR] ALS dataset must contain LEFT, CENTER and RIGHT labels.")
+        return 1
+
+    lines = [
+        "=" * 68,
+        "EYECOMM MACHINE LEARNING EVALUATION REPORT (SCHEMA V2)",
+        "=" * 68,
+        f"Generated : {datetime.now().astimezone().isoformat(timespec='seconds')}",
+        f"ALS samples : {len(als_df)} frames",
+        f"ALS participants : {als_df['participant_id'].nunique()}",
+        "ALS class distribution:",
+        counts.to_string(),
+        "",
+    ]
+
+    y_pred_cv, cv_description = grouped_validation(als_df)
+    lines.append("--- 1. ALS PARTICIPANT-LEVEL VALIDATION ---")
+    lines.append(cv_description)
+    if y_pred_cv is not None:
+        lines.extend(describe_metrics(als_df["target_direction"], y_pred_cv, "LOSO performance"))
+    lines.append("")
+
+    # Fit final model on the complete ALS cohort after validation has been reported.
+    model = make_classifier()
+    model.fit(als_df[FEATURE_COLS], als_df["target_direction"])
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    bundle = {
+        "schema_version": 2,
+        "model": model,
+        "feature_cols": FEATURE_COLS,
+        "classes": LABELS,
+        "training_participant_ids": sorted(als_df["participant_id"].unique().tolist()),
+        "trained_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    joblib.dump(bundle, MODEL_PATH)
+
+    importances = pd.Series(model.feature_importances_, index=FEATURE_COLS).sort_values(ascending=False)
+    lines.append("--- 2. RANDOM FOREST FEATURE IMPORTANCE ---")
+    for feature, score in importances.items():
+        lines.append(f"{feature:<18}: {score * 100:.2f}%")
+    lines.append(f"Saved model: {MODEL_PATH}")
+    lines.append("")
+
+    # External cohort evaluation: students are never used to fit the ALS model.
+    if STUDENTS_CSV_PATH.is_file():
+        try:
+            students = load_dataset(STUDENTS_CSV_PATH, "Healthy-student evaluation dataset")
+            overlap = set(students["participant_id"]) & set(als_df["participant_id"])
+            if overlap:
+                lines.append(
+                    "WARNING: participant IDs overlap between ALS training and student "
+                    f"evaluation datasets: {sorted(overlap)}"
+                )
+            student_pred = model.predict(students[FEATURE_COLS])
+            lines.append("")
+            lines.extend(describe_metrics(
+                students["target_direction"], student_pred,
+                f"--- 3. CROSS-COHORT EVALUATION ({students['participant_id'].nunique()} student participants) ---",
+            ))
+
+            if "rule_direction" in students.columns:
+                rule_valid = students["rule_direction"].astype(str).str.upper().isin(VALID_DIRECTIONS)
+                if rule_valid.any():
+                    y_rule = students.loc[rule_valid, "rule_direction"].astype(str).str.upper()
+                    y_true_rule = students.loc[rule_valid, "target_direction"]
+                    lines.append("")
+                    lines.extend(describe_metrics(y_true_rule, y_rule, "Rule-based baseline on the same valid student frames"))
+
+            if "participant_id" in students.columns:
+                students = students.assign(rf_prediction=student_pred)
+                participant_scores = students.assign(
+                    correct=(students["rf_prediction"] == students["target_direction"]).astype(int)
+                ).groupby("participant_id")["correct"].mean() * 100
+                lines.append("\nStudent participant-level RF accuracy:")
+                lines.append(participant_scores.round(2).to_string())
+
+            for condition in ("glasses", "lighting"):
+                if condition in students.columns:
+                    lines.append(f"\nRF accuracy by {condition}:")
+                    grouped = students.assign(
+                        correct=(students["rf_prediction"] == students["target_direction"]).astype(int)
+                    ).groupby(condition)["correct"].mean() * 100
+                    lines.append(grouped.round(2).to_string())
+
+            if "frame_processing_ms" in students.columns:
+                values = pd.to_numeric(students["frame_processing_ms"], errors="coerce").dropna()
+                if not values.empty:
+                    lines.append(f"\nMean frame processing time: {values.mean():.2f} ms")
+            if "ml_inference_ms" in students.columns:
+                values = pd.to_numeric(students["ml_inference_ms"], errors="coerce").dropna()
+                if not values.empty:
+                    lines.append(f"Mean recorded ML inference time: {values.mean():.3f} ms")
+        except Exception as exc:
+            lines.append(f"\nStudent evaluation could not be completed: {exc}")
     else:
-        n_splits = min(5, y_als.value_counts().min())
-        cv_strategy = StratifiedKFold(n_splits=max(2, n_splits), shuffle=True, random_state=42)
-        cv_name = "Stratified K-Fold (Single-Participant Preliminary Check)"
-        y_pred_cv = cross_val_predict(clf, X_als, y_als, cv=cv_strategy)
-
-    cv_acc = accuracy_score(y_als, y_pred_cv) * 100
-    present_labels = [lbl for lbl in LABELS if lbl in y_als.unique()]
-
-    lines.append(f"--- 1. CORE ALS MODEL VALIDATION ({cv_name}) ---")
-    lines.append(f"Validation Accuracy  : {cv_acc:.2f}%\n")
-    lines.append("Classification Report:")
-    lines.append(classification_report(y_als, y_pred_cv, labels=present_labels, zero_division=0))
-    lines.append(f"Confusion Matrix (rows=Actual, cols=Predicted {present_labels}):")
-    lines.append(str(confusion_matrix(y_als, y_pred_cv, labels=present_labels)) + "\n")
-
-    # 3. Fit Final Core Model on All ALS Patient Data & Export with joblib
-    clf.fit(X_als, y_als)
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    joblib.dump({"model": clf, "feature_cols": FEATURE_COLS}, MODEL_PATH)
-
-    importances = pd.Series(clf.feature_importances_, index=FEATURE_COLS).sort_values(ascending=False)
-    lines.append("--- 2. FEATURE IMPORTANCE (RANDOM FOREST) ---")
-    for feat, score in importances.items():
-        lines.append(f"  {feat:<15}: {score * 100:.2f}%")
-    lines.append(f"\n[SAVED] Trained model exported to: {MODEL_PATH}\n")
-
-    # 4. Evaluate Cross-Cohort Generality on the 20 Healthy UIA Students
-    if os.path.isfile(STUDENTS_CSV_PATH):
-        stu_df = pd.read_csv(STUDENTS_CSV_PATH)
-        stu_df = stu_df.dropna(subset=FEATURE_COLS + ["target_direction"]).copy()
-        stu_df["target_direction"] = stu_df["target_direction"].str.upper().str.strip()
-
-        if len(stu_df) > 0:
-            stu_df["rf_pred"] = clf.predict(stu_df[FEATURE_COLS])
-            stu_df["rf_correct"] = (stu_df["rf_pred"] == stu_df["target_direction"]).astype(int)
-
-            rf_gen_acc = stu_df["rf_correct"].mean() * 100
-            rule_base_acc = stu_df["rule_correct"].mean() * 100 if "rule_correct" in stu_df.columns else 0.0
-            avg_latency = stu_df["latency_ms"].mean() if "latency_ms" in stu_df.columns else 0.0
-            n_students = stu_df["participant_id"].nunique()
-
-            lines.append(f"--- 3. GENERALITY EVALUATION ({n_students} HEALTHY UIA STUDENTS, {len(stu_df)} FRAMES) ---")
-            lines.append(f"Random Forest Generality Accuracy : {rf_gen_acc:.2f}%")
-            lines.append(f"Rule-Based GazeFilter Accuracy    : {rule_base_acc:.2f}%")
-            lines.append(f"Average Frame Processing Latency  : {avg_latency:.2f} ms\n")
-
-            if "glasses" in stu_df.columns:
-                lines.append("Generality Accuracy by Eyewear:")
-                for grp, val in (stu_df.groupby("glasses")["rf_correct"].mean() * 100).items():
-                    lines.append(f"  {grp:<15}: {val:.2f}%")
-                lines.append("")
-
-            if "lighting" in stu_df.columns:
-                lines.append("Generality Accuracy by Lighting:")
-                for grp, val in (stu_df.groupby("lighting")["rf_correct"].mean() * 100).items():
-                    lines.append(f"  {grp:<15}: {val:.2f}%")
-                lines.append("")
-    else:
-        lines.append("--- 3. GENERALITY EVALUATION ---")
-        lines.append(f"Pending: {STUDENTS_CSV_PATH} not found yet. Run student sessions with COHORT = 'HEALTHY_STUDENT'.\n")
+        lines.append("--- 3. CROSS-COHORT EVALUATION ---")
+        lines.append(f"Pending: collect separate student data at {STUDENTS_CSV_PATH}")
 
     report_text = "\n".join(lines)
+    REPORT_PATH.write_text(report_text, encoding="utf-8")
     print(report_text)
-
-    with open(REPORT_PATH, "w", encoding="utf-8") as f:
-        f.write(report_text)
-    print(f"[SAVED] Full evaluation summary written to: {REPORT_PATH}")
+    print(f"\n[SAVED] {REPORT_PATH}")
+    print(f"[SAVED] {MODEL_PATH}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
