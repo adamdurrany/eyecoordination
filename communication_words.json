@@ -14,7 +14,7 @@
         },
         {
             "label": "WATER",
-            "spoken_phrase": "I would like some water",
+            "spoken_phrase": "Please bring me a glass of water",
             "category": "Needs",
             "action": "speak"
         },

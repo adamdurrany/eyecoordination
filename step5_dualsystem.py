@@ -5,7 +5,12 @@ import cv2
 import numpy as np
 
 from speech_service import SpeechService
-from board_config import load_board
+from board_config import CONFIG_PATH, load_board
+from caregiver_store import (
+    log_patient_event,
+    get_unnotified_patient_updates,
+    mark_patient_update_notified,
+)
 
 from step2_blinkdetector import BlinkDetector
 from step3_calibratedgaze import (
@@ -148,7 +153,8 @@ def draw_board(screen, selected, tokens):
 
 def draw_screen(
     state, frame, sample, calib, selected,
-    tokens, direction, notice, caregiver
+    tokens, direction, notice, caregiver, emergency_confirmation,
+    caregiver_update
 ):
     screen = np.zeros((720, 1280, 3), dtype=np.uint8)
     screen[:] = BG
@@ -212,6 +218,28 @@ def draw_screen(
         (255, 220, 125)
     )
 
+    # Separate patient-facing banner for caregiver responses.
+    if caregiver_update:
+        update_type = caregiver_update.get("type")
+        banner_color = (
+            (150, 95, 25) if update_type == "acknowledged"
+            else (45, 125, 55)
+        )
+        cv2.rectangle(screen, (32, 510), (1248, 552), banner_color, -1)
+        cv2.rectangle(screen, (32, 510), (1248, 552), WHITE, 1)
+        put(
+            screen,
+            fit_text(caregiver_update.get("text", ""), 1180, 0.62),
+            48, 538, 0.62, WHITE, 2
+        )
+
+    if emergency_confirmation:
+        put(
+            screen,
+            fit_text("CONFIRM EMERGENCY: blink again to send alert", 950, 0.62),
+            38, 525, 0.62, (40, 40, 255), 2
+        )
+
     put(
         screen,
         "Center to re-arm | Look LEFT/RIGHT to move | Hold blink to select",
@@ -234,6 +262,7 @@ def draw_screen(
 
 
 def run_app(show_caregiver=False):
+    global BOARD_ITEMS, WORDS
     profile = load_profile()
 
     state = "BLINK_TEST" if profile else "CALIBRATING"
@@ -262,6 +291,13 @@ def run_app(show_caregiver=False):
     )
 
     last_select = float("-inf")
+    emergency_confirmation = None
+    emergency_confirmation_deadline = 0.0
+    emergency_confirmation_seconds = 8.0
+    try:
+        board_mtime = CONFIG_PATH.stat().st_mtime_ns
+    except OSError:
+        board_mtime = None
 
     # Phase 1: initialise one background speech service.
     # Speech runs outside the camera loop so eye tracking stays responsive.
@@ -269,6 +305,12 @@ def run_app(show_caregiver=False):
 
     if speech.error:
         notice = f"Speech unavailable: {speech.error}"
+
+    # Poll the shared database for caregiver status changes.
+    last_caregiver_update_poll = 0.0
+    caregiver_update_banner = None
+    caregiver_update_banner_deadline = 0.0
+    caregiver_update_poll_seconds = 0.5
 
     cap = open_camera()
     mesh = make_mesh()
@@ -286,6 +328,68 @@ def run_app(show_caregiver=False):
                 break
 
             now = time.monotonic()
+
+            # Notify the patient when the caregiver acknowledges or resolves an alert.
+            if now - last_caregiver_update_poll >= caregiver_update_poll_seconds:
+                last_caregiver_update_poll = now
+                try:
+                    updates = get_unnotified_patient_updates(limit=10)
+                    if updates:
+                        update = updates[0]
+                        label = update["label"]
+
+                        if update["notification_type"] == "acknowledged":
+                            patient_message = (
+                                f"Your caregiver has received your {label} request."
+                            )
+                            update_type = "acknowledged"
+                        else:
+                            patient_message = (
+                                f"Your caregiver has attended to your {label} request."
+                            )
+                            update_type = "resolved"
+
+                        caregiver_update_banner = {
+                            "type": update_type,
+                            "text": patient_message,
+                        }
+                        caregiver_update_banner_deadline = now + 7.0
+
+                        # Attempt one voice announcement for this status change.
+                        if not speech.speak(patient_message):
+                            print(
+                                "Caregiver response voice notification unavailable: "
+                                + (speech.error or "speech service is not ready")
+                            )
+
+                        # Store delivery marker so this update is not repeated on every poll.
+                        mark_patient_update_notified(
+                            update["event_id"], update_type
+                        )
+                except Exception as exc:
+                    print(f"Caregiver response polling failed: {exc}")
+
+            if caregiver_update_banner and now > caregiver_update_banner_deadline:
+                caregiver_update_banner = None
+
+            if emergency_confirmation and now > emergency_confirmation_deadline:
+                expired_label = emergency_confirmation["label"]
+                emergency_confirmation = None
+                notice = f"Emergency confirmation expired: {expired_label}. No alert was sent."
+            # Reload caregiver-edited communication words without restarting.
+            try:
+                current_board_mtime = CONFIG_PATH.stat().st_mtime_ns
+                if current_board_mtime != board_mtime:
+                    updated_items = load_board()
+                    if updated_items:
+                        BOARD_ITEMS = updated_items
+                        WORDS = tuple(item["label"] for item in BOARD_ITEMS)
+                        selected = min(selected, len(BOARD_ITEMS) - 1)
+                        board_mtime = current_board_mtime
+                        notice = "Caregiver updated the communication board."
+            except OSError:
+                pass
+
 
             # ===================================
             # STATE 1: CALIBRATION
@@ -363,20 +467,71 @@ def run_app(show_caregiver=False):
 
                             if item["action"] == "clear":
                                 tokens.clear()
+                                emergency_confirmation = None
                                 notice = "Message cleared."
                             else:
-                                tokens.append(word)
+                                phrase = item["spoken_phrase"]
+                                is_emergency = (
+                                    word == "HELP"
+                                    or item.get("category", "").strip().lower() == "emergency"
+                                )
 
-                                # Speak the caregiver-configurable phrase for this button.
-                                queued = speech.speak(item["spoken_phrase"])
-                                if queued:
-                                    notice = f"Selected; speaking: {word}"
+                                if is_emergency:
+                                    # Require a second deliberate selection of the same
+                                    # emergency button before sending the caregiver alert.
+                                    if (
+                                        emergency_confirmation
+                                        and emergency_confirmation["label"] == word
+                                        and now <= emergency_confirmation_deadline
+                                    ):
+                                        tokens.append(word)
+                                        queued = speech.speak(phrase)
+                                        try:
+                                            log_patient_event(
+                                                label=word,
+                                                spoken_phrase=phrase,
+                                                emergency=True,
+                                            )
+                                            notice = f"CONFIRMED: emergency alert sent for {word}."
+                                        except Exception as exc:
+                                            notice = f"Emergency logging failed: {exc}"
+                                            print(notice)
+                                        if not queued:
+                                            notice += " Speech unavailable."
+                                        emergency_confirmation = None
+                                    else:
+                                        emergency_confirmation = {
+                                            "label": word,
+                                            "spoken_phrase": phrase,
+                                        }
+                                        emergency_confirmation_deadline = (
+                                            now + emergency_confirmation_seconds
+                                        )
+                                        notice = (
+                                            f"Confirm {word}: blink again within "
+                                            f"{int(emergency_confirmation_seconds)} seconds to alert caregiver."
+                                        )
                                 else:
-                                    notice = (
-                                        "Speech failed: "
-                                        + (speech.error or "speech engine is not ready")
-                                    )
-                                    print(notice)
+                                    emergency_confirmation = None
+                                    tokens.append(word)
+                                    queued = speech.speak(phrase)
+                                    try:
+                                        log_patient_event(
+                                            label=word,
+                                            spoken_phrase=phrase,
+                                            emergency=False,
+                                        )
+                                    except Exception as exc:
+                                        print(f"Caregiver event logging failed: {exc}")
+
+                                    if queued:
+                                        notice = f"Selected; speaking: {word}"
+                                    else:
+                                        notice = (
+                                            "Speech failed: "
+                                            + (speech.error or "speech engine is not ready")
+                                        )
+                                        print(notice)
 
                             last_select = now
 
@@ -409,7 +564,8 @@ def run_app(show_caregiver=False):
             screen = draw_screen(
                 state, frame, sample, calibrator,
                 selected, tokens, direction,
-                notice, caregiver
+                notice, caregiver, emergency_confirmation,
+                caregiver_update_banner
             )
 
             cv2.imshow(WINDOW, screen)
@@ -446,10 +602,12 @@ def run_app(show_caregiver=False):
 
                 if key == ord("u") and tokens:
                     tokens.pop()
+                    emergency_confirmation = None
                     notice = "Last word removed."
 
                 elif key == ord("x"):
                     tokens.clear()
+                    emergency_confirmation = None
                     notice = "Message cleared."
 
                 elif key == ord("s"):
