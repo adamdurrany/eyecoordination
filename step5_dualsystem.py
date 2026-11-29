@@ -1,6 +1,6 @@
-
-"""EyeComm main app: calibration, blink verification and communication board."""
+"""EyeComm main app: ergonomic gaze/auto-scan navigation, 1-button auto-calibration, ML auto-eval & caregiver sync."""
 import os
+import statistics
 import time
 import cv2
 import numpy as np
@@ -12,12 +12,25 @@ from caregiver_store import (
     get_unnotified_patient_updates,
     mark_patient_update_notified,
 )
+from gaze_logger import EyeCommMLLogger
 
 from step2_blinkdetector import BlinkDetector
 from step3_calibratedgaze import (
     Calibrator, GazeFilter, Navigator, load_profile,
     make_mesh, open_camera, read_frame, read_key,
 )
+
+# ===================================
+# SESSION METADATA (UPDATE PER USER)
+# ===================================
+PARTICIPANT_ID = os.getenv("EYECOMM_PARTICIPANT_ID", "UIA-S01").strip() or "UIA-S01"
+COHORT = os.getenv("EYECOMM_COHORT", "HEALTHY_STUDENT").strip().upper() or "HEALTHY_STUDENT"
+GLASSES = os.getenv("EYECOMM_GLASSES", "none").strip() or "none"
+LIGHTING = os.getenv("EYECOMM_LIGHTING", "bright").strip() or "bright"
+
+RESEARCH_LOG_INTERVAL_SECONDS = 0.10  # maximum 10 labelled samples per second
+RESEARCH_SETTLE_SECONDS = 1.0
+AUTO_SCAN_INTERVAL_SECONDS = 1.35     # seconds per button in hands-free Auto-Scan mode
 
 BOARD_PAGES = load_pages()
 CURRENT_PAGE_INDEX = 0
@@ -29,15 +42,108 @@ WHITE = (245, 245, 245)
 CYAN = (235, 205, 35)
 GREEN = (110, 230, 100)
 RED = (60, 75, 245)
+AMBER = (50, 185, 255)
 
-# Research-mode metadata is supplied through PowerShell environment variables.
-# Use pseudonymous participant IDs; do not enter patient names or other direct identifiers.
-RESEARCH_PARTICIPANT_ID = os.getenv("EYECOMM_PARTICIPANT_ID", "").strip()
-RESEARCH_COHORT = os.getenv("EYECOMM_COHORT", "ALS_PATIENT").strip().upper()
-RESEARCH_GLASSES = os.getenv("EYECOMM_GLASSES", "unknown").strip()
-RESEARCH_LIGHTING = os.getenv("EYECOMM_LIGHTING", "unknown").strip()
-RESEARCH_LOG_INTERVAL_SECONDS = 0.10  # maximum 10 labelled samples per second
-RESEARCH_SETTLE_SECONDS = 1.0
+class ErgonomicGazeFilter(GazeFilter):
+    """Balanced threshold (0.54) + center deadzone so resting gaze at CENTER never drifts LEFT/RIGHT."""
+
+    def __init__(self, profile, activate_threshold=0.54, release_threshold=0.38, min_delta=0.018):
+        super().__init__(profile)
+        self.activate_threshold = activate_threshold
+        self.release_threshold = release_threshold
+        self.min_delta = min_delta
+
+    def update(self, ratio):
+        self.recent.append(ratio)
+        median = statistics.median(self.recent)
+        self.smooth = (
+            median if self.smooth is None
+            else 0.4 * median + 0.6 * self.smooth
+        )
+        c = self.profile["center"]
+        delta = self.smooth - c
+
+        # Deadzone: ignore tiny resting jitter when looking straight at CENTER
+        if abs(delta) < self.min_delta:
+            self.direction = "CENTER"
+            return self.direction
+
+        left_span = self.profile["left"] - c
+        right_span = self.profile["right"] - c
+        left_score = (delta / left_span) if abs(left_span) > 1e-6 else 0.0
+        right_score = (delta / right_span) if abs(right_span) > 1e-6 else 0.0
+
+        if self.direction == "LEFT" and left_score > self.release_threshold:
+            return self.direction
+        if self.direction == "RIGHT" and right_score > self.release_threshold:
+            return self.direction
+
+        if left_score >= self.activate_threshold:
+            self.direction = "LEFT"
+        elif right_score >= self.activate_threshold:
+            self.direction = "RIGHT"
+        else:
+            self.direction = "CENTER"
+        return self.direction
+
+
+class ErgonomicNavigator(Navigator):
+    """Hold-to-Scroll navigation: holding LEFT/RIGHT steps smoothly without forcing CENTER ping-pong."""
+
+    def __init__(self, initial_delay=0.50, repeat_delay=0.72, center_rearm=0.20):
+        self.initial_delay = initial_delay
+        self.repeat_delay = repeat_delay
+        self.center_rearm = center_rearm
+        super().__init__()
+
+    def reset(self):
+        self.armed = True
+        self.center_at = None
+        self.side = None
+        self.side_at = None
+        self.scrolling = False
+
+    def update(self, direction, now):
+        if direction == "CENTER":
+            if self.center_at is None:
+                self.center_at = now
+            if now - self.center_at >= self.center_rearm:
+                self.armed = True
+            self.side = None
+            self.side_at = None
+            self.scrolling = False
+            return 0
+
+        self.center_at = None
+        if not self.armed:
+            return 0
+
+        if direction != self.side:
+            self.side = direction
+            self.side_at = now
+            self.scrolling = False
+            return 0
+
+        if self.side_at is None:
+            self.side_at = now
+            return 0
+
+        delay = self.repeat_delay if self.scrolling else self.initial_delay
+        if now - self.side_at >= delay:
+            self.side_at = now
+            self.scrolling = True
+            return -1 if direction == "LEFT" else 1
+        return 0
+        if self.side_at is None:
+            self.side_at = now
+            return 0
+
+        delay = self.repeat_delay if self.scrolling else self.initial_delay
+        if now - self.side_at >= delay:
+            self.side_at = now
+            self.scrolling = True
+            return -1 if direction == "LEFT" else 1
+        return 0
 
 
 def refresh_current_page_globals():
@@ -148,7 +254,7 @@ def draw_calibration(screen, calib, auto_calib=False):
 def draw_auto_eval(screen, target_label, frames_done, frames_total):
     put(
         screen,
-        "AUTO ACCURACY TEST - Look at the RED dot (keep eyes open)",
+        "AUTO ACCURACY TEST - Follow the RED dot (keep both eyes open)",
         42, 185, 0.85, CYAN, 2
     )
 
@@ -167,24 +273,33 @@ def draw_auto_eval(screen, target_label, frames_done, frames_total):
             WHITE if active else (140, 140, 140), 2
         )
 
+    bar_w = int(600 * (frames_done / max(1, frames_total)))
+    cv2.rectangle(screen, (340, 455), (940, 483), (65, 65, 65), -1)
+    cv2.rectangle(screen, (340, 455), (340 + bar_w, 483), GREEN, -1)
+
     put(
         screen,
         f"Recording {target_label}: {frames_done} / {frames_total} frames (~1 sec)",
-        42, 495, 0.85, GREEN, 2
+        455, 520, 0.78, WHITE, 2
     )
 
 
-def draw_board(screen, selected, tokens):
+def draw_board(screen, selected, tokens, auto_scan=False, scan_progress=0.0):
     cv2.rectangle(screen, (32, 92), (1248, 173), (45, 42, 37), -1)
     put(screen, "MESSAGE", 52, 120, 0.56, (155, 185, 202), 1)
     message = " ".join(tokens) if tokens else "No message yet"
     put(screen, fit_text(message, 1160, 0.95), 52, 156, 0.95)
 
     page = BOARD_PAGES[CURRENT_PAGE_INDEX]
+    mode_tag = (
+        "MODE: AUTO-SCAN (Eyes relaxed at CENTER)"
+        if auto_scan
+        else "MODE: ERGONOMIC GAZE (Wrap + Hold-to-Scroll)"
+    )
     put(
         screen,
-        f"{page['title'].upper()}  |  PAGE {CURRENT_PAGE_INDEX + 1} OF {len(BOARD_PAGES)}",
-        42, 198, 0.58, (155, 185, 202), 1
+        f"{page['title'].upper()}  |  PAGE {CURRENT_PAGE_INDEX + 1} OF {len(BOARD_PAGES)}  |  {mode_tag}",
+        42, 198, 0.54, AMBER if auto_scan else (155, 185, 202), 1
     )
 
     display_items = get_selectable_items()
@@ -204,7 +319,7 @@ def draw_board(screen, selected, tokens):
         is_clear = item["action"] == "clear"
 
         if active:
-            fill = (115, 85, 15)
+            fill = (35, 110, 95) if auto_scan else (115, 85, 15)
         elif is_navigation:
             fill = (48, 66, 82)
         elif is_clear:
@@ -212,11 +327,17 @@ def draw_board(screen, selected, tokens):
         else:
             fill = (57, 52, 46)
 
-        border_color = CYAN if active else (
-            (100, 145, 175) if is_navigation else (95, 90, 80)
+        border_color = GREEN if (active and auto_scan) else (
+            CYAN if active else (
+                (100, 145, 175) if is_navigation else (95, 90, 80)
+            )
         )
         cv2.rectangle(screen, (x1, y1), (x2, y2), fill, -1)
         cv2.rectangle(screen, (x1, y1), (x2, y2), border_color, 3)
+
+        if active and auto_scan and scan_progress > 0.0:
+            bar_w = int((card_w - 6) * min(1.0, max(0.0, scan_progress)))
+            cv2.rectangle(screen, (x1 + 3, y2 - 8), (x1 + 3 + bar_w, y2 - 3), GREEN, -1)
 
         label = item["label"]
         scale = 0.82 if len(label) > 12 else 1.02
@@ -242,7 +363,7 @@ def draw_board(screen, selected, tokens):
 
 
 def draw_research_board(screen, research_target, research_capturing):
-    """Display controlled LEFT/CENTER/RIGHT targets during data collection."""
+    """Display controlled LEFT/CENTER/RIGHT targets during manual data collection."""
     put(screen, "RESEARCH DATA COLLECTION", 42, 150, 0.95, CYAN, 2)
     put(
         screen,
@@ -271,9 +392,9 @@ def draw_research_board(screen, research_target, research_capturing):
 def draw_screen(
     state, frame, sample, calib, selected,
     tokens, direction, notice, caregiver, emergency_confirmation,
-    caregiver_update, research_mode=False, research_target=None, research_capturing=False
-    tokens, direction, notice, caregiver,
-    auto_eval_info=None, auto_calib=False
+    caregiver_update, research_mode=False, research_target=None,
+    research_capturing=False, auto_eval_info=None, auto_calib=False,
+    auto_scan=False, scan_progress=0.0
 ):
     screen = np.zeros((720, 1280, 3), dtype=np.uint8)
     screen[:] = BG
@@ -282,10 +403,8 @@ def draw_screen(
     put(screen, state.replace("_", " "), 270, 54, 0.75)
 
     put(
-        screen, "Q: Quit   K: Calibrate   M: Caregiver   R: Research",
-        715, 52, 0.55, (190, 190, 190), 1
-        screen, "Q: Quit   K: Calibrate   T: Auto-Test (4.5s)   M: Caregiver",
-        560, 52, 0.55, (190, 190, 190), 1
+        screen, "A: Auto-Scan   K: Calibrate   T: Auto-Test   M: Cam   R: Research   Q: Quit",
+        495, 52, 0.52, (190, 190, 190), 1
     )
 
     if state == "CALIBRATING":
@@ -309,13 +428,14 @@ def draw_screen(
             125, 385, 0.8
         )
 
-    elif state == "COMM_BOARD" and research_mode:
-        draw_research_board(screen, research_target, research_capturing)
-    elif auto_eval_info is not None:
+    elif state == "COMM_BOARD" and auto_eval_info is not None:
         draw_auto_eval(screen, *auto_eval_info)
 
+    elif state == "COMM_BOARD" and research_mode:
+        draw_research_board(screen, research_target, research_capturing)
+
     else:
-        draw_board(screen, selected, tokens)
+        draw_board(screen, selected, tokens, auto_scan=auto_scan, scan_progress=scan_progress)
 
     cv2.line(
         screen, (32, 560), (1248, 560),
@@ -323,17 +443,18 @@ def draw_screen(
     )
 
     status = (
+        f"ID: {PARTICIPANT_ID}  |  "
         f"Face: {'DETECTED' if sample else 'LOST'}  |  "
         f"Gaze: {direction}  |  "
         f"EAR: {sample['ear_left']:.2f}/{sample['ear_right']:.2f}"
         if sample
-        else "TRACKING LOST - navigation and selection disabled"
+        else f"ID: {PARTICIPANT_ID}  |  TRACKING LOST - navigation and selection disabled"
     )
 
     put(
         screen,
-        fit_text(status, 1130, 0.64),
-        38, 605, 0.64,
+        fit_text(status, 1130, 0.62),
+        38, 605, 0.62,
         GREEN if sample else (50, 110, 245)
     )
 
@@ -344,7 +465,6 @@ def draw_screen(
         (255, 220, 125)
     )
 
-    # Separate patient-facing banner for caregiver responses.
     if caregiver_update:
         update_type = caregiver_update.get("type")
         banner_color = (
@@ -366,10 +486,15 @@ def draw_screen(
             38, 493, 0.62, (40, 40, 255), 2
         )
 
+    footer_hint = (
+        "AUTO-SCAN ON: Relax eyes at CENTER, blink ~0.5s when highlighted | Press A for Gaze mode"
+        if auto_scan
+        else "Hold LEFT/RIGHT to scroll (wraps around) | Blink ~0.5s to select | Press A for Auto-Scan"
+    )
     put(
         screen,
-        "Center to re-arm | Look LEFT/RIGHT to move | Hold blink to select | T: Auto-Log 90 frames",
-        38, 687, 0.55,
+        footer_hint,
+        38, 687, 0.54,
         (170, 170, 170), 1
     )
 
@@ -405,25 +530,27 @@ def run_app(show_caregiver=False):
         if profile else None
     )
 
-    gaze = GazeFilter(profile) if profile else None
-    nav = Navigator()
+    gaze = ErgonomicGazeFilter(profile) if profile else None
+    nav = ErgonomicNavigator()
 
     selected = 0
     tokens = []
     direction = "CENTER"
     caregiver = show_caregiver
 
-    # Research mode is OFF by default and never changes the normal patient workflow.
+    # Auto-Scan state (press 'A' to toggle hands-free scanning so eyes can rest at CENTER)
+    auto_scan = False
+    last_scan_step = time.monotonic()
+
     research_mode = False
     research_target = None
     research_settle_until = 0.0
     last_research_log_at = 0.0
-    research_logger = None
 
     notice = (
-        "Saved profile loaded: verify deliberate blink."
+        "Saved profile loaded: close both eyes ~0.5s to unlock (or K to recalibrate)."
         if profile
-        else "No valid profile: press SPACE to auto-calibrate."
+        else "No valid profile: press SPACE once to auto-calibrate."
     )
 
     last_select = float("-inf")
@@ -435,8 +562,6 @@ def run_app(show_caregiver=False):
     except OSError:
         board_mtime = None
 
-    # Phase 1: initialise one background speech service.
-    # Speech runs outside the camera loop so eye tracking stays responsive.
     speech = SpeechService()
 
     ml_logger = EyeCommMLLogger(
@@ -447,11 +572,11 @@ def run_app(show_caregiver=False):
     )
     use_ml_model = ml_logger.model is not None
 
-    # One-button auto-calibration state
+    # 1-button auto-calibration state (CENTER -> LEFT -> RIGHT)
     auto_calib = False
     auto_calib_wait_start = 0.0
 
-    # One-button automatic evaluation state (LEFT -> CENTER -> RIGHT, 30 frames each)
+    # 1-button automatic evaluation state (LEFT -> CENTER -> RIGHT, 30 frames each)
     AUTO_TARGETS = ["LEFT", "CENTER", "RIGHT"]
     FRAMES_PER_TARGET = 30
     auto_eval_active = False
@@ -464,17 +589,21 @@ def run_app(show_caregiver=False):
     elif use_ml_model:
         notice += " [ML RandomForest active]"
 
-    # Poll the shared database for caregiver status changes.
     last_caregiver_update_poll = 0.0
     caregiver_update_banner = None
     caregiver_update_banner_deadline = 0.0
     caregiver_update_poll_seconds = 0.5
 
-    cap = open_camera()
+    try:
+        cap = open_camera(0)
+    except RuntimeError:
+        cap = open_camera(1)
     mesh = make_mesh()
 
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 1280, 720)
+
+    warmup_misses = 0
 
     try:
         while True:
@@ -482,15 +611,22 @@ def run_app(show_caregiver=False):
             frame, sample = read_frame(cap, mesh)
 
             if frame is None:
+                warmup_misses += 1
+                if warmup_misses <= 15:
+                    time.sleep(0.05)
+                    continue
                 notice = "Camera read failed."
                 print(notice)
                 break
+            warmup_misses = 0
 
             now = time.monotonic()
             rule_direction_for_log = None
             research_valid_gaze_frame = False
+            auto_eval_info = None
+            scan_progress = 0.0
 
-            # Notify the patient when the caregiver acknowledges or resolves an alert.
+            # Poll caregiver acknowledgements / resolutions
             if now - last_caregiver_update_poll >= caregiver_update_poll_seconds:
                 last_caregiver_update_poll = now
                 try:
@@ -516,14 +652,12 @@ def run_app(show_caregiver=False):
                         }
                         caregiver_update_banner_deadline = now + 7.0
 
-                        # Attempt one voice announcement for this status change.
                         if not speech.speak(patient_message):
                             print(
                                 "Caregiver response voice notification unavailable: "
                                 + (speech.error or "speech service is not ready")
                             )
 
-                        # Store delivery marker so this update is not repeated on every poll.
                         mark_patient_update_notified(
                             update["event_id"], update_type
                         )
@@ -537,7 +671,8 @@ def run_app(show_caregiver=False):
                 expired_label = emergency_confirmation["label"]
                 emergency_confirmation = None
                 notice = f"Emergency confirmation expired: {expired_label}. No alert was sent."
-            # Reload caregiver-edited communication words without restarting.
+
+            # Reload caregiver-edited communication pages live
             try:
                 current_board_mtime = CONFIG_PATH.stat().st_mtime_ns
                 if current_board_mtime != board_mtime:
@@ -564,8 +699,6 @@ def run_app(show_caregiver=False):
             except OSError:
                 pass
 
-            auto_eval_info = None
-
             # ===================================
             # STATE 1: CALIBRATION (1-BUTTON AUTO)
             # ===================================
@@ -573,7 +706,11 @@ def run_app(show_caregiver=False):
             if state == "CALIBRATING":
                 if auto_calib and sample is not None:
                     if calibrator.started is None:
-                        if (now - auto_calib_wait_start) >= 1.20:
+                        ready = (
+                            sample["ratio"] is not None
+                            and min(sample["ear_left"], sample["ear_right"]) >= 0.15
+                        )
+                        if ready and (now - auto_calib_wait_start) >= 1.20:
                             cmd_char = calibrator.TARGETS[calibrator.index][1]
                             calibrator.begin(ord(cmd_char), now, sample)
                             auto_calib_wait_start = now
@@ -584,7 +721,7 @@ def run_app(show_caregiver=False):
 
                 if completed is not None:
                     profile = completed
-                    gaze = GazeFilter(profile)
+                    gaze = ErgonomicGazeFilter(profile)
                     auto_calib = False
 
                     blink = BlinkDetector(
@@ -597,7 +734,7 @@ def run_app(show_caregiver=False):
 
                     notice = (
                         "Calibration saved! "
-                        "Close both eyes ~1s to verify blink."
+                        "Close both eyes ~0.5s to unlock board."
                     )
 
             # ===================================
@@ -605,8 +742,10 @@ def run_app(show_caregiver=False):
             # ===================================
 
             elif sample is None:
-                blink.reset()
-                gaze.reset()
+                if blink:
+                    blink.reset()
+                if gaze:
+                    gaze.reset()
                 nav.reset()
                 direction = "LOST"
 
@@ -621,13 +760,14 @@ def run_app(show_caregiver=False):
                     if event:
                         state = "COMM_BOARD"
                         last_select = now
+                        last_scan_step = now
 
                         nav.reset()
                         gaze.reset()
 
                         notice = (
-                            "Blink verified! Press T once for 4.5s auto-test, "
-                            "or look left/right to use board."
+                            "Board unlocked! Hold LEFT/RIGHT to scroll, "
+                            "or press A for hands-free Auto-Scan."
                         )
 
                 # ===================================
@@ -636,32 +776,19 @@ def run_app(show_caregiver=False):
 
                 elif state == "COMM_BOARD":
 
-                    if research_mode:
-                        # Research mode records gaze only. It deliberately disables
-                        # patient word selection/page navigation while a trial is active.
-                        if blink.eyes_closed or event:
-                            nav.reset()
-                            gaze.reset()
-                            direction = "BLINK" if blink.eyes_closed else "CENTER"
-                        elif sample["ratio"] is None:
-                            gaze.reset()
-                            nav.reset()
-                            direction = "GAZE LOST"
-                        else:
-                            direction = gaze.update(sample["ratio"])
-                            rule_direction_for_log = direction
-                            research_valid_gaze_frame = direction in ("LEFT", "CENTER", "RIGHT")
-                    # Guided 1-button auto logging sequence
+                    # 1-button guided auto-logging (T key)
                     if auto_eval_active and sample["ratio"] is not None:
                         target_lbl = AUTO_TARGETS[auto_stage]
                         rule_dir = gaze.update(sample["ratio"])
                         ml_dir = ml_logger.predict(sample, profile)
                         direction = ml_dir if (use_ml_model and ml_dir is not None) else rule_dir
 
-                        # Give user 0.6s eye-shift buffer before logging 30 frames
-                        if (now - auto_stage_start) >= 0.60 and not blink.eyes_closed:
-                            ml_logger.log_frame(sample, target_lbl, rule_dir, frame_start, profile)
-                            auto_frames_done += 1
+                        if (now - auto_stage_start) >= 0.70 and not blink.eyes_closed:
+                            logged = ml_logger.log_frame(
+                                sample, target_lbl, rule_dir, frame_start, profile
+                            )
+                            if logged is not False:
+                                auto_frames_done += 1
 
                         auto_eval_info = (target_lbl, auto_frames_done, FRAMES_PER_TARGET)
 
@@ -679,7 +806,24 @@ def run_app(show_caregiver=False):
                             else:
                                 notice = f"Now look at {AUTO_TARGETS[auto_stage]}..."
 
+                    # Optional manual research mode (R key)
+                    elif research_mode:
+                        if blink.eyes_closed or event:
+                            nav.reset()
+                            gaze.reset()
+                            direction = "BLINK" if blink.eyes_closed else "CENTER"
+                        elif sample["ratio"] is None:
+                            gaze.reset()
+                            nav.reset()
+                            direction = "GAZE LOST"
+                        else:
+                            direction = gaze.update(sample["ratio"])
+                            rule_direction_for_log = direction
+                            research_valid_gaze_frame = direction in ("LEFT", "CENTER", "RIGHT")
+
+                    # Normal multi-page patient communication board
                     elif blink.eyes_closed:
+                        # Pause scanning/scrolling immediately while eyes are closing to click
                         nav.reset()
                         gaze.reset()
                         direction = "BLINK"
@@ -688,136 +832,117 @@ def run_app(show_caregiver=False):
                         nav.reset()
                         gaze.reset()
                         direction = "CENTER"
+                        last_scan_step = now
 
                         if now - last_select >= 0.70:
-                            item = BOARD_ITEMS[selected]
-                            word = item["label"]
+                            selected_item = get_selectable_items()[selected]
 
-                    else:
-                        if blink.eyes_closed:
-                            nav.reset()
-                            gaze.reset()
-                            direction = "BLINK"
+                            if selected_item["action"] == "previous_page":
+                                emergency_confirmation = None
+                                if change_board_page(-1, speech):
+                                    notice = f"Opened page: {BOARD_PAGES[CURRENT_PAGE_INDEX]['title']}"
+                                    selected = 0
+                                nav.reset()
+                                gaze.reset()
+                                direction = "CENTER"
 
-                        elif event:
-                            nav.reset()
-                            gaze.reset()
-                            direction = "CENTER"
+                            elif selected_item["action"] == "next_page":
+                                emergency_confirmation = None
+                                if change_board_page(1, speech):
+                                    notice = f"Opened page: {BOARD_PAGES[CURRENT_PAGE_INDEX]['title']}"
+                                    selected = 0
+                                nav.reset()
+                                gaze.reset()
+                                direction = "CENTER"
 
-                            if now - last_select >= 0.70:
-                                selected_item = get_selectable_items()[selected]
+                            else:
+                                item = selected_item
+                                word = item["label"]
 
-                                if selected_item["action"] == "previous_page":
+                                if item["action"] == "clear":
+                                    tokens.clear()
                                     emergency_confirmation = None
-                                    if change_board_page(-1, speech):
-                                        notice = f"Opened page: {BOARD_PAGES[CURRENT_PAGE_INDEX]['title']}"
-                                        selected = 0
-                                    nav.reset()
-                                    gaze.reset()
-                                    direction = "CENTER"
-
-                                elif selected_item["action"] == "next_page":
-                                    emergency_confirmation = None
-                                    if change_board_page(1, speech):
-                                        notice = f"Opened page: {BOARD_PAGES[CURRENT_PAGE_INDEX]['title']}"
-                                        selected = 0
-                                    nav.reset()
-                                    gaze.reset()
-                                    direction = "CENTER"
-
-                                queued = speech.speak(item["spoken_phrase"])
-                                if queued:
-                                    notice = f"Selected; speaking: {word}"
+                                    notice = "Message cleared."
                                 else:
-                                    item = selected_item
-                                    word = item["label"]
+                                    phrase = item["spoken_phrase"]
+                                    is_emergency = (
+                                        word == "HELP"
+                                        or item.get("category", "").strip().lower() == "emergency"
+                                    )
 
-                                    if item["action"] == "clear":
-                                        tokens.clear()
-                                        emergency_confirmation = None
-                                        notice = "Message cleared."
-                                    else:
-                                        phrase = item["spoken_phrase"]
-                                        is_emergency = (
-                                            word == "HELP"
-                                            or item.get("category", "").strip().lower() == "emergency"
-                                        )
-
-                                        if is_emergency:
-                                            # Require a second deliberate selection of the same
-                                            # emergency button before sending the caregiver alert.
-                                            if (
-                                                emergency_confirmation
-                                                and emergency_confirmation["label"] == word
-                                                and now <= emergency_confirmation_deadline
-                                            ):
-                                                tokens.append(word)
-                                                queued = speech.speak(phrase)
-                                                try:
-                                                    log_patient_event(
-                                                        label=word,
-                                                        spoken_phrase=phrase,
-                                                        emergency=True,
-                                                    )
-                                                    notice = f"CONFIRMED: emergency alert sent for {word}."
-                                                except Exception as exc:
-                                                    notice = f"Emergency logging failed: {exc}"
-                                                    print(notice)
-                                                if not queued:
-                                                    notice += " Speech unavailable."
-                                                emergency_confirmation = None
-                                            else:
-                                                emergency_confirmation = {
-                                                    "label": word,
-                                                    "spoken_phrase": phrase,
-                                                }
-                                                emergency_confirmation_deadline = (
-                                                    now + emergency_confirmation_seconds
-                                                )
-                                                notice = (
-                                                    f"Confirm {word}: blink again within "
-                                                    f"{int(emergency_confirmation_seconds)} seconds to alert caregiver."
-                                                )
-                                        else:
-                                            emergency_confirmation = None
+                                    if is_emergency:
+                                        if (
+                                            emergency_confirmation
+                                            and emergency_confirmation["label"] == word
+                                            and now <= emergency_confirmation_deadline
+                                        ):
                                             tokens.append(word)
                                             queued = speech.speak(phrase)
                                             try:
                                                 log_patient_event(
                                                     label=word,
                                                     spoken_phrase=phrase,
-                                                    emergency=False,
+                                                    emergency=True,
                                                 )
+                                                notice = f"CONFIRMED: emergency alert sent for {word}."
                                             except Exception as exc:
-                                                print(f"Caregiver event logging failed: {exc}")
-
-                                            if queued:
-                                                notice = f"Selected; speaking: {word}"
-                                            else:
-                                                notice = (
-                                                    "Speech failed: "
-                                                    + (speech.error or "speech engine is not ready")
-                                                )
+                                                notice = f"Emergency logging failed: {exc}"
                                                 print(notice)
+                                            if not queued:
+                                                notice += " Speech unavailable."
+                                            emergency_confirmation = None
+                                        else:
+                                            emergency_confirmation = {
+                                                "label": word,
+                                                "spoken_phrase": phrase,
+                                            }
+                                            emergency_confirmation_deadline = (
+                                                now + emergency_confirmation_seconds
+                                            )
+                                            notice = (
+                                                f"Confirm {word}: blink again within "
+                                                f"{int(emergency_confirmation_seconds)} seconds to alert caregiver."
+                                            )
+                                    else:
+                                        emergency_confirmation = None
+                                        tokens.append(word)
+                                        queued = speech.speak(phrase)
+                                        try:
+                                            log_patient_event(
+                                                label=word,
+                                                spoken_phrase=phrase,
+                                                emergency=False,
+                                            )
+                                        except Exception as exc:
+                                            print(f"Caregiver event logging failed: {exc}")
 
-                                last_select = now
+                                        if queued:
+                                            notice = f"Selected; speaking: {word}"
+                                        else:
+                                            notice = (
+                                                "Speech failed: "
+                                                + (speech.error or "speech engine is not ready")
+                                            )
+                                            print(notice)
 
-                        elif sample["ratio"] is None:
-                            gaze.reset()
-                            nav.reset()
-                            direction = "GAZE LOST"
+                            last_select = now
 
-                        else:
-                            direction = gaze.update(sample["ratio"])
-                            step = nav.update(direction, now)
+                    elif auto_scan:
+                        # Hands-free Auto-Scan: eyes rest at CENTER; highlight steps automatically
+                        direction = "AUTO-SCAN"
+                        elapsed_scan = now - last_scan_step
+                        scan_progress = elapsed_scan / AUTO_SCAN_INTERVAL_SECONDS
+                        if elapsed_scan >= AUTO_SCAN_INTERVAL_SECONDS:
+                            selected = (selected + 1) % len(WORDS)
+                            last_scan_step = now
+                            scan_progress = 0.0
+                            notice = f"Auto-Scan: {WORDS[selected]} (blink to select)"
 
-                            if step:
-                                selected = max(
-                                    0,
-                                    min(
-                                        len(WORDS) - 1,
-                                        selected + step
-                                    )
+                    elif sample["ratio"] is None:
+                        gaze.reset()
+                        nav.reset()
+                        direction = "GAZE LOST"
+
                     else:
                         rule_dir = gaze.update(sample["ratio"])
                         ml_dir = ml_logger.predict(sample, profile)
@@ -826,40 +951,30 @@ def run_app(show_caregiver=False):
                         step = nav.update(direction, now)
 
                         if step:
-                            selected = max(
-                                0,
-                                min(
-                                    len(WORDS) - 1,
-                                    selected + step
-                                )
+                            selected = (selected + step) % len(WORDS)
+                            notice = f"Highlighted: {WORDS[selected]}"
 
-                                notice = f"Highlighted: {WORDS[selected]}"
-
-            # Log only labelled, valid gaze frames during an explicitly enabled research trial.
-            # The target label is selected by the researcher, not inferred from the classifier.
+            # Manual research-mode frame logging (when R mode is active)
             if (
                 research_mode
-                and research_logger is not None
                 and research_target is not None
                 and research_valid_gaze_frame
                 and now >= research_settle_until
                 and now - last_research_log_at >= RESEARCH_LOG_INTERVAL_SECONDS
             ):
                 try:
-                    logged = research_logger.log_frame(
+                    logged = ml_logger.log_frame(
                         sample=sample,
                         target_direction=research_target,
                         rule_direction=rule_direction_for_log,
                         frame_start=frame_start,
                         profile=profile,
                     )
-                    if logged:
+                    if logged is not False:
                         last_research_log_at = now
                 except Exception as exc:
                     notice = f"Research logging stopped: {exc}"
                     print(notice)
-                    research_logger.close()
-                    research_logger = None
                     research_mode = False
                     research_target = None
 
@@ -874,8 +989,11 @@ def run_app(show_caregiver=False):
                 caregiver_update_banner,
                 research_mode=research_mode,
                 research_target=research_target,
-                research_capturing=(research_target is not None and now >= research_settle_until)
-                notice, caregiver, auto_eval_info, auto_calib
+                research_capturing=(research_target is not None and now >= research_settle_until),
+                auto_eval_info=auto_eval_info,
+                auto_calib=auto_calib,
+                auto_scan=auto_scan,
+                scan_progress=scan_progress,
             )
 
             cv2.imshow(WINDOW, screen)
@@ -888,56 +1006,39 @@ def run_app(show_caregiver=False):
             if key == ord("m"):
                 caregiver = not caregiver
 
-            # Toggle controlled research data-collection mode (communication selection pauses).
-            elif key == ord("r") and state == "COMM_BOARD":
+            elif key == ord("a") and state == "COMM_BOARD" and not auto_eval_active and not research_mode:
+                auto_scan = not auto_scan
+                last_scan_step = now
+                nav.reset()
+                gaze.reset()
+                notice = (
+                    "Auto-Scan ON: relax eyes at CENTER and blink when your word highlights."
+                    if auto_scan
+                    else "Auto-Scan OFF: ergonomic gaze navigation restored."
+                )
+
+            elif key == ord("r") and state == "COMM_BOARD" and not auto_eval_active:
+                auto_scan = False
                 if research_mode:
                     research_mode = False
                     research_target = None
-                    if research_logger is not None:
-                        research_logger.close()
-                        research_logger = None
                     notice = "Research mode OFF. Patient communication restored."
                 else:
-                    try:
-                        if not RESEARCH_PARTICIPANT_ID:
-                            raise ValueError(
-                                "Set EYECOMM_PARTICIPANT_ID before enabling research mode. "
-                                "Use a pseudonymous participant ID."
-                            )
-                        from gaze_logger import EyeCommMLLogger
+                    research_mode = True
+                    research_target = None
+                    notice = (
+                        f"Research mode ON ({PARTICIPANT_ID}). "
+                        "Press 1 LEFT, 2 CENTER, 3 RIGHT; 0 pauses target."
+                    )
 
-                        research_logger = EyeCommMLLogger(
-                            participant_id=RESEARCH_PARTICIPANT_ID,
-                            cohort=RESEARCH_COHORT,
-                            glasses=RESEARCH_GLASSES,
-                            lighting=RESEARCH_LIGHTING,
-                        )
-                        research_mode = True
-                        research_target = None
-                        if research_logger.model_warning:
-                            print("[EyeComm ML] " + research_logger.model_warning)
-                        notice = (
-                            f"Research mode ON ({RESEARCH_COHORT}). "
-                            "Press 1 LEFT, 2 CENTER, 3 RIGHT; 0 pauses target."
-                        )
-                    except Exception as exc:
-                        research_mode = False
-                        research_target = None
-                        research_logger = None
-                        notice = f"Could not start research mode: {exc}"
-                        print(notice)
-
-            # Recalibrate
             elif key == ord("k"):
-                if research_logger is not None:
-                    research_logger.close()
-                    research_logger = None
                 research_mode = False
                 research_target = None
+                auto_eval_active = False
+                auto_calib = False
+                auto_scan = False
                 state = "CALIBRATING"
                 calibrator = Calibrator()
-                auto_calib = False
-                auto_eval_active = False
 
                 blink = None
                 gaze = None
@@ -945,13 +1046,13 @@ def run_app(show_caregiver=False):
                 nav.reset()
                 selected = 0
 
-                notice = "Press SPACE once to auto-calibrate LEFT -> CENTER -> RIGHT."
+                notice = "Press SPACE once to auto-calibrate CENTER -> LEFT -> RIGHT."
 
             elif state == "CALIBRATING":
                 if key == ord(" "):
                     auto_calib = True
                     auto_calib_wait_start = now - 1.20
-                    notice = "Auto-Calibrating LEFT -> CENTER -> RIGHT..."
+                    notice = "Auto-Calibrating CENTER -> LEFT -> RIGHT..."
                 else:
                     calibrator.begin(key, now, sample)
 
@@ -974,35 +1075,8 @@ def run_app(show_caregiver=False):
                         research_target = None
                         notice = "Research target paused. No samples are being recorded."
 
-                else:
-                    if key == ord("u") and tokens:
-                        tokens.pop()
-                        emergency_confirmation = None
-                        notice = "Last word removed."
-
-                    elif key == ord("x"):
-                        tokens.clear()
-                        emergency_confirmation = None
-                        notice = "Message cleared."
-
-                    elif key == ord("s"):
-                        selected_phrases = [
-                            item["spoken_phrase"]
-                            for token in tokens
-                            for item in BOARD_ITEMS
-                            if item["label"] == token and item["action"] == "speak"
-                        ]
-                        message = " ".join(selected_phrases).strip()
-                        if message:
-                            if speech.speak(message):
-                                notice = "Complete message queued for speech."
-                            else:
-                                notice = (
-                                    "Speech failed: "
-                                    + (speech.error or "speech engine is not ready")
-                                )
-                                print(notice)
-                if key == ord("t") and not auto_eval_active:
+                elif key == ord("t") and not auto_eval_active:
+                    auto_scan = False
                     auto_eval_active = True
                     auto_stage = 0
                     auto_frames_done = 0
@@ -1011,10 +1085,12 @@ def run_app(show_caregiver=False):
 
                 elif key == ord("u") and tokens:
                     tokens.pop()
+                    emergency_confirmation = None
                     notice = "Last word removed."
 
                 elif key == ord("x"):
                     tokens.clear()
+                    emergency_confirmation = None
                     notice = "Message cleared."
 
                 elif key == ord("s"):
@@ -1029,12 +1105,14 @@ def run_app(show_caregiver=False):
                         if speech.speak(message):
                             notice = "Complete message queued for speech."
                         else:
-                            notice = "No message to speak."
+                            notice = (
+                                "Speech failed: "
+                                + (speech.error or "speech engine is not ready")
+                            )
+                            print(notice)
+                    else:
+                        notice = "No message to speak."
 
-                        # Reset tracking state after speech.
-                        blink.reset()
-                        gaze.reset()
-                        nav.reset()
                     blink.reset()
                     gaze.reset()
                     nav.reset()
@@ -1047,9 +1125,6 @@ def run_app(show_caregiver=False):
                         notice = "Train models/als_gaze_rf.joblib first."
 
     finally:
-        # Close the optional research CSV writer and speech worker cleanly.
-        if research_logger is not None:
-            research_logger.close()
         speech.close()
         ml_logger.close()
         cap.release()
