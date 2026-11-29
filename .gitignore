@@ -5,3 +5,7 @@ thesis_figures/
 desktop.ini
 __pycache__/
 *.pyc
+*.bak
+calibration_profile.json
+data/*.db
+logs/*.csv

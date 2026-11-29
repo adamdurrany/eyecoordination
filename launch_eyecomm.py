@@ -1,7 +1,7 @@
 """Start the EyeComm patient app and caregiver dashboard together.
 
 Run this file with:
-    python run_both.py
+    python launch_eyecomm.py
 
 The patient app owns the webcam. The caregiver dashboard uses the shared
 SQLite database and does not open the webcam.
@@ -14,7 +14,7 @@ import time
 
 PROJECT_DIR = Path(__file__).resolve().parent
 CAREGIVER_SCRIPT = PROJECT_DIR / "caregiver_dashboard.py"
-PATIENT_SCRIPT = PROJECT_DIR / "step5_dualsystem.py"
+PATIENT_SCRIPT = PROJECT_DIR / "patient_app.py"
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
     ]
     if missing:
         print("Missing required file(s): " + ", ".join(missing))
-        print("Place run_both.py beside caregiver_dashboard.py and step5_dualsystem.py.")
+        print("Place launch_eyecomm.py beside caregiver_dashboard.py and patient_app.py.")
         input("Press Enter to close...")
         return
 

@@ -14,8 +14,8 @@ from caregiver_store import (
 )
 from gaze_logger import EyeCommMLLogger
 
-from step2_blinkdetector import BlinkDetector
-from step3_calibratedgaze import (
+from blink_detector import BlinkDetector
+from gaze_tracker import (
     Calibrator, GazeFilter, Navigator, load_profile,
     make_mesh, open_camera, read_frame, read_key,
 )

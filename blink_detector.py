@@ -2,7 +2,7 @@
 """Standalone blink test and reusable intentional-blink detector."""
 import time
 import cv2
-from step3_calibratedgaze import (load_profile, make_mesh, open_camera,
+from gaze_tracker import (load_profile, make_mesh, open_camera,
                                   read_frame, read_key)
 
 
